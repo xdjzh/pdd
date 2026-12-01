@@ -315,28 +315,69 @@ class Engine(object):
         self._post(_do)
 
     async def _report_many(self, ids):
-        for sid in ids:
+        """串行批量举报：任何一家出问题都不能把整批卡住。
+
+        上限 / 未登录 / 忙碌 / 异常都只影响这一家，记录后立刻继续下一家；
+        忙碌（心跳、刷新星级）先等一会儿再重试，别因为撞上心跳就白漏一家。
+        """
+        total = len(ids)
+        done, limited, skipped = [], [], []
+
+        def progress(idx, text):
+            self.emit("multi_report", "[%d/%d] %s" % (idx, total, text))
+
+        for idx, sid in enumerate(ids, 1):
             if self._closed:
                 break
             s = self.sessions.get(sid)
+            name = s.name if s else sid
             if not s or not s.store.has_login(sid):
-                self.emit("multi_report", "跳过未登录店铺")
+                skipped.append(name)
+                progress(idx, "跳过 %s：未登录" % name)
                 continue
+
+            # 心跳/刷新最多占用几秒，等它做完再跑；实在不结束才跳过
+            waited = 0
+            while s.busy() and waited < 20 and not self._closed:
+                await asyncio.sleep(1)
+                waited += 1
             if s.busy():
-                self.emit("multi_report", "跳过 %s：正在执行其他任务" % s.name)
+                skipped.append(name)
+                progress(idx, "跳过 %s：一直在执行其他任务，可稍后单独重试" % name)
                 continue
+
             if s.core.daily_limit_state():
-                self.emit("multi_report", "跳过 %s：今日已达上限" % s.name)
+                limited.append(name)
+                progress(idx, "%s 今日已达上限，跳过，继续下一家" % name)
+                self.emit("daily_limit", sid, name, int(getattr(s, "reported", 0) or 0))
                 continue
+
             try:
-                self.emit("multi_report", "开始举报：%s" % s.name)
+                progress(idx, "开始举报：%s" % name)
                 await s.run_exclusive(s.run_report(), kind="report")
+                if s.daily_limit or s.core.daily_limit_state():
+                    limited.append(name)
+                    progress(idx, "%s 已到上限（本次 %d 条），继续下一家"
+                             % (name, int(getattr(s, "reported", 0) or 0)))
+                else:
+                    done.append(name)
+                    progress(idx, "%s 处理完（本次 %d 条）"
+                             % (name, int(getattr(s, "reported", 0) or 0)))
             except asyncio.CancelledError:
                 break
             except Exception:
                 traceback.print_exc()
+                skipped.append(name)
+                progress(idx, "%s 执行异常，已跳过，继续下一家" % name)
             await asyncio.sleep(1)
-        self.emit("multi_report", "勾选店铺已处理完")
+
+        parts = ["批量举报结束：完成 %d 家" % len(done)]
+        if limited:
+            parts.append("上限 %d 家（%s）" % (len(limited), "、".join(limited[:5])))
+        if skipped:
+            parts.append("跳过 %d 家（%s）" % (len(skipped), "、".join(skipped[:5])))
+        parts.append("上限店铺明天额度恢复后再跑即可")
+        self.emit("multi_report", "；".join(parts))
 
     async def _cleanup(self):
         for s in list(self.sessions.values()):

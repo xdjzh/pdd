@@ -179,6 +179,7 @@ class App(object):
         self._login_queue = []       # 勾选多家时的扫码队列（逐家弹窗口，不并发）
         self._login_poll = None      # 队列轮询的 after id
         self._login_total = 0
+        self._limit_win = None       # 上限提醒小窗（非模态，不挡批量任务）
         self._menu_row = None        # 右键菜单打开时命中的行（扫码登录只针对它）
         # 启动那一刻真正跑起来的版本（下载完补丁后也不会误显示成新版）
         self._running_ver = _ver_state()
@@ -786,6 +787,61 @@ class App(object):
             except Exception:
                 pass
 
+    def _close_limit_notice(self, win):
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+        if getattr(self, "_limit_win", None) is win:
+            self._limit_win = None
+
+    def _limit_notice(self, title, text):
+        """上限提醒：非模态小窗，不抢焦点、不打断批量举报，12 秒自动收起。
+
+        旧版用 messagebox.showwarning，模态框一弹，用户就以为整批任务停了；
+        而且批量任务是引擎线程在跑，弹窗期间状态栏也不再更新，看起来像卡死。
+        """
+        try:
+            self.status_var.set("%s：%s（已跳过本店，继续其他店铺）"
+                                % (title, str(text).split("\n")[0]))
+        except Exception:
+            pass
+        if self._locked or not self._visible():
+            self._toast(title, text)
+            return
+        try:
+            old = getattr(self, "_limit_win", None)
+            if old and old.winfo_exists():
+                old.destroy()
+            t = self.t
+            win = tk.Toplevel(self.root)
+            self._limit_win = win
+            win.title(title)
+            win.resizable(False, False)
+            win.configure(bg=t["card"])
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            tk.Label(win, text="⏸  " + title, bg=t["card"], fg=t["danger"],
+                     font=(self.fam, max(12, self.fs["md"] + 1), "bold"),
+                     anchor="w").pack(fill=tk.X, padx=16, pady=(14, 4))
+            body = text + "\n\n批量举报会自动跳过本店，继续其他店铺。"
+            tk.Label(win, text=body, bg=t["card"], fg=t["text"],
+                     font=(self.fam, self.fs["sm"]), wraplength=388,
+                     justify="left", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 6))
+            bar = tk.Frame(win, bg=t["card"])
+            bar.pack(fill=tk.X)
+            PillButton(bar, t, "知道了", lambda: self._close_limit_notice(win),
+                       kind="secondary", fam=self.fam, size=self.fs["sm"],
+                       height=30).pack(side=tk.RIGHT, padx=14, pady=(0, 12))
+            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+            win.geometry("+%d+%d" % (max(20, sw - 450), max(20, sh - 250)))
+            win.after(12000, lambda: self._close_limit_notice(win))
+        except Exception:
+            self._toast(title, text)
+
     def _tick(self):
         if self._closing:
             return
@@ -843,12 +899,11 @@ class App(object):
                     title = "已到达当日举报上限"
                     text = ("店铺：%s\n\n平台已触发风控，本店铺已自动暂停。\n"
                             "本次已举报 %d 条。\n\n"
+                            "批量举报会自动跳过这家，继续处理其他店铺；"
                             "明天额度恢复后点「开始举报」即可继续，"
                             "登录态会一直保持在线。" % (name, reported))
-                    if self._locked or not self._visible():
-                        self._toast(title, text)
-                    else:
-                        messagebox.showwarning(title, text, parent=self.root)
+                    # 非模态提醒：模态框会让用户误以为整批任务停了
+                    self._limit_notice(title, text)
         except Exception:
             pass
         self.root.after(800, self._tick)
